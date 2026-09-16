@@ -1,5 +1,16 @@
 [
   {
+    "version": "v1.2.1",
+    "date": "16/09/2026",
+    "title": "Table Corruption Fix",
+    "changes": {
+      "Fixed": [
+        "Headers, query, path, url, and multipart tables with no value for a field could corrupt the whole file — missing values now show as \"—\" instead of a literal empty cell",
+        "Environment and request values with a leftover Insomnia-style {{ _.VAR }} reference are now normalized to {{VAR}}"
+      ]
+    }
+  },
+  {
     "version": "v1.2.0",
     "date": "02/09/2026",
     "title": "Script Translation & Detection Fix",

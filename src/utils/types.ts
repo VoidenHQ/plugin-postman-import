@@ -172,10 +172,10 @@ export function getAuthParam(source: PostmanAuthParam[] | Record<string, any> | 
   if (!source) return undefined;
   if (Array.isArray(source)) {
     const found = source.find((p) => p?.key === key);
-    return found?.value !== undefined && found?.value !== null ? String(found.value) : undefined;
+    return found?.value !== undefined && found?.value !== null ? normalizeTemplateVars(String(found.value)) : undefined;
   }
   if (typeof source === 'object' && source[key] !== undefined && source[key] !== null) {
-    return String(source[key]);
+    return normalizeTemplateVars(String(source[key]));
   }
   return undefined;
 }
@@ -185,14 +185,29 @@ export function isPostmanFolder(item: PostmanItem): item is PostmanFolder {
 }
 
 /**
+ * Postman's own template syntax is already Voiden's plain {{VAR}} — no
+ * conversion needed. But a collection that was migrated from Insomnia (Insomnia
+ * can export to, and Postman can import, each other's formats) or hand-edited
+ * can carry over Insomnia's native `{{ _.VAR }}` namespace syntax, which
+ * Voiden's {{VAR}} substitution doesn't recognize — the reference silently
+ * never resolves at runtime. Strip a stray `_.` prefix (and its surrounding
+ * whitespace) back down to Voiden's plain form wherever a template reference
+ * could appear: URL, headers, query/path/body values, auth fields.
+ */
+export function normalizeTemplateVars<T extends string | undefined>(text: T): T {
+  if (!text) return text;
+  return text.replace(/\{\{\s*_\.\s*([^}]+?)\s*\}\}/g, '{{$1}}') as T;
+}
+
+/**
  * Normalize URL to always return a string
  * Handles both v2.0.0 (string) and v2.1.0 (object) formats
  */
 export function normalizePostmanUrl(url: PostmanUrl | string): string {
   if (typeof url === 'string') {
-    return url;
+    return normalizeTemplateVars(url);
   }
-  return url.raw;
+  return normalizeTemplateVars(url.raw);
 }
 
 /**
@@ -225,15 +240,19 @@ export function convertColonPathParams(url: string): string {
  * inferred from `:name` in the raw URL.
  */
 export function extractPostmanPathParams(url: PostmanUrl | string): Array<[string, string, string]> {
+  // "—", never "" — a Postman path variable very commonly has no value set
+  // (the collection just names the variable), and the editor's ProseMirror
+  // engine rejects an empty text node outright, silently discarding the
+  // whole block it's in.
   if (typeof url === 'object' && url.variable && url.variable.length > 0) {
     return url.variable
       .filter((v) => !v.disabled)
-      .map((v) => [v.key, v.value ?? '', extractDescriptionText(v.description)] as [string, string, string]);
+      .map((v) => [v.key, normalizeTemplateVars(v.value) || '—', extractDescriptionText(v.description)] as [string, string, string]);
   }
 
   const raw = typeof url === 'string' ? url : url.raw;
   if (!raw) return [];
   const { rest } = splitUrlAuthority(raw);
   const matches = rest.match(/:([a-zA-Z0-9_]+)/g);
-  return matches ? matches.map((m) => [m.slice(1), '', ''] as [string, string, string]) : [];
+  return matches ? matches.map((m) => [m.slice(1), '—', ''] as [string, string, string]) : [];
 }

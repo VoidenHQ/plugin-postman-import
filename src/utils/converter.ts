@@ -7,7 +7,7 @@ import type {
   PostmanRequestBody,
   PostmanItem,
 } from "./types";
-import { isPostmanFolder, isPostmanEnvironmentExport, normalizePostmanUrl, convertColonPathParams, extractPostmanPathParams, getAuthParam, extractDescriptionText } from "./types";
+import { isPostmanFolder, isPostmanEnvironmentExport, normalizePostmanUrl, convertColonPathParams, extractPostmanPathParams, getAuthParam, extractDescriptionText, normalizeTemplateVars } from "./types";
 import { getVoidenApiHelpers } from "./useVoidenApiHelpers";
 import { translatePostmanScript } from "./scriptTranslator";
 
@@ -24,7 +24,16 @@ import { translatePostmanScript } from "./scriptTranslator";
 function withOptionalDescriptions(
   rows: [string, string, string][]
 ): [string, string][] | [string, string, string][] {
-  return rows.some((row) => row[2]) ? rows : rows.map(([key, value]) => [key, value] as [string, string]);
+  if (!rows.some((row) => row[2])) {
+    // Nothing has a real description — drop the column entirely rather
+    // than showing an all-placeholder third column.
+    return rows.map(([key, value]) => [key, value] as [string, string]);
+  }
+  // At least one row has a real description, so every row keeps the
+  // column — but a row with no description of its own must not end up
+  // with a literal "", which the editor's ProseMirror engine rejects and
+  // silently discards the whole block for.
+  return rows.map(([key, value, description]) => [key, value, description || "—"] as [string, string, string]);
 }
 
 /**
@@ -53,8 +62,12 @@ function makeTableCell(content: any[]) {
   };
 }
 
+// Never emit an empty text node — the editor's ProseMirror engine rejects
+// one outright and silently discards the whole block it's in the next time
+// the file is opened. "—" is the same placeholder the voiden skill's own
+// table docs recommend for a genuinely-empty cell.
 function makeTextCell(text?: string) {
-  return makeTableCell(text ? [{ type: "text", text }] : []);
+  return makeTableCell([{ type: "text", text: text || "—" }]);
 }
 
 /**
@@ -215,10 +228,10 @@ async function buildMultipartRow(field: PostmanFormParam): Promise<any> {
     }
     // File isn't resolvable on this machine — keep the original path visible as text
     // rather than silently dropping it.
-    return { type: "tableRow", attrs: { disabled: false }, content: [keyCell, makeTextCell(src || "")] };
+    return { type: "tableRow", attrs: { disabled: false }, content: [keyCell, makeTextCell(src)] };
   }
 
-  return { type: "tableRow", attrs: { disabled: false }, content: [keyCell, makeTextCell(field.value || "")] };
+  return { type: "tableRow", attrs: { disabled: false }, content: [keyCell, makeTextCell(normalizeTemplateVars(field.value))] };
 }
 
 /**
@@ -339,7 +352,7 @@ export const convertPostmanRequestToVoidenSchema = async (data: PostmanRequest):
     if (activeHeaders.length > 0) {
       const headersBlock = helpers.createHeadersTableNode(
         withOptionalDescriptions(
-          activeHeaders.map(h => [h.key, h.value, extractDescriptionText(h.description)] as [string, string, string])
+          activeHeaders.map(h => [h.key, normalizeTemplateVars(h.value) || "—", extractDescriptionText(h.description)] as [string, string, string])
         )
       );
       blocks.push(headersBlock);
@@ -358,7 +371,7 @@ export const convertPostmanRequestToVoidenSchema = async (data: PostmanRequest):
       if (activeQueries.length > 0) {
         const queryBlock = helpers.createQueryTableNode(
           withOptionalDescriptions(
-            activeQueries.map(q => [q.key, q.value, extractDescriptionText(q.description)] as [string, string, string])
+            activeQueries.map(q => [q.key, normalizeTemplateVars(q.value) || "—", extractDescriptionText(q.description)] as [string, string, string])
           )
         );
         blocks.push(queryBlock);
@@ -372,16 +385,17 @@ export const convertPostmanRequestToVoidenSchema = async (data: PostmanRequest):
       // 4a. Raw body (JSON, XML, HTML, Text)
       if (body.mode === "raw" && body.raw) {
         const language = detectBodyLanguage(body);
+        const raw = normalizeTemplateVars(body.raw);
 
         if (language === 'json') {
-          blocks.push(helpers.createJsonBodyNode(body.raw, "json"));
+          blocks.push(helpers.createJsonBodyNode(raw, "json"));
         } else if (language === 'xml') {
-          blocks.push(helpers.createXMLBodyNode(body.raw, "xml"));
+          blocks.push(helpers.createXMLBodyNode(raw, "xml"));
         } else if (language === 'html') {
-          blocks.push(helpers.createXMLBodyNode(body.raw, "html"));
+          blocks.push(helpers.createXMLBodyNode(raw, "html"));
         } else {
           // For plain text, use JSON body node with text type
-          blocks.push(helpers.createJsonBodyNode(body.raw, "text"));
+          blocks.push(helpers.createJsonBodyNode(raw, "text"));
         }
       }
 
@@ -390,7 +404,7 @@ export const convertPostmanRequestToVoidenSchema = async (data: PostmanRequest):
         const activeParams = body.urlencoded.filter(f => !f.disabled);
         if (activeParams.length > 0) {
           const urlencodedBlock = helpers.createUrlTableNode(
-            activeParams.map(f => [f.key, f.value] as [string, string])
+            activeParams.map(f => [f.key, normalizeTemplateVars(f.value) || "—"] as [string, string])
           );
           blocks.push(urlencodedBlock);
         }
@@ -407,7 +421,7 @@ export const convertPostmanRequestToVoidenSchema = async (data: PostmanRequest):
             blocks.push({ type: "multipart-table", content: [{ type: "table", content: rows }] });
           } else {
             const multipartBlock = helpers.createMultipartTableNode(
-              activeFormData.map(f => [f.key, f.value || ""] as [string, string])
+              activeFormData.map(f => [f.key, normalizeTemplateVars(f.value) || "—"] as [string, string])
             );
             blocks.push(multipartBlock);
           }
@@ -585,7 +599,10 @@ export const processItems = async (
 export const importPostmanEnvironment = async (env: PostmanEnvironmentExport) => {
   const variables = (env.values || [])
     .filter((v) => v.enabled !== false)
-    .map((v) => ({ key: v.key, value: v.value }));
+    // A variable's own value can reference another variable (e.g.
+    // base_url: "{{host}}/api") — normalize a stray Insomnia-style `_.`
+    // prefix there too, same as any header/body/url value.
+    .map((v) => ({ key: v.key, value: normalizeTemplateVars(v.value) }));
 
   if (variables.length > 0) {
     const envName = env.name || "Postman";
@@ -652,8 +669,13 @@ export const importPostmanCollection = async (
       }
     }
     if (json && json.variable && json.variable.length > 0) {
-      //@ts-ignore
-      await (window as any).electron?.env?.extendEnvs(`${rootFolderName} collection variables`, json.variable);
+      const collectionVariables = json.variable
+        .filter((v: any) => v?.disabled !== true && v?.enabled !== false)
+        .map((v: any) => ({ key: v.key, value: normalizeTemplateVars(v.value) }));
+      if (collectionVariables.length > 0) {
+        //@ts-ignore
+        await (window as any).electron?.env?.extendEnvs(`${rootFolderName} collection variables`, collectionVariables);
+      }
     }
 
     // Process items with global progress tracking
