@@ -3,9 +3,9 @@
  * Voiden's `voiden.*` scripting API (see the voiden-scripting skill for the
  * full target API). Translation only happens if the ENTIRE script resolves
  * to recognized, safe patterns — if any line contains something this module
- * doesn't understand (control flow, `pm.sendRequest`, an unrecognized chai
- * matcher, custom helper functions, ...), the WHOLE script is left
- * untranslated and falls back to the existing commented-out rendering.
+ * doesn't understand (unsupported control flow, an unrecognized chai matcher,
+ * unsupported response/pm calls, custom helper functions, ...), the WHOLE
+ * script is left untranslated and falls back to commented-out rendering.
  * Never a half-translated, half-commented script.
  *
  * Chai matcher → voiden.assert operator mapping is shared conceptually with
@@ -66,6 +66,1120 @@ function escapeForAlternation(keys: string[]): string {
 }
 
 const MATCHER_ALTERNATION = escapeForAlternation(Object.keys(CHAI_MATCHER_MAP));
+
+const ALLOWED_REQUEST_OBJECT_KEYS = new Set([
+  'url',
+  'method',
+  'header',
+  'headers',
+  'body',
+  'queryParams',
+  'pathParams',
+  'timeout',
+  'followRedirects',
+  'contentType',
+]);
+
+function skipStringLiteral(source: string, quoteIndex: number): number {
+  const quote = source[quoteIndex];
+  for (let i = quoteIndex + 1; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (quote === '`' && ch === '$' && source[i + 1] === '{') {
+      const exprEnd = findMatchingDelimiter(source, i + 1, '{', '}');
+      if (exprEnd === -1) return source.length - 1;
+      i = exprEnd;
+      continue;
+    }
+    if (ch === quote) return i;
+  }
+  return source.length - 1;
+}
+
+function canStartRegexLiteral(source: string, slashIndex: number): boolean {
+  for (let i = slashIndex - 1; i >= 0; i--) {
+    const ch = source[i];
+    if (/\s/.test(ch)) continue;
+    if ('(=,:![!&|?{};\n\r'.includes(ch)) return true;
+    const prevWord = source.slice(Math.max(0, i - 8), i + 1);
+    return /\b(return|case|throw|typeof|void|delete|in|of)$/.test(prevWord);
+  }
+  return true;
+}
+
+function skipRegexLiteral(source: string, slashIndex: number): number {
+  let inClass = false;
+  for (let i = slashIndex + 1; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '[') { inClass = true; continue; }
+    if (ch === ']') { inClass = false; continue; }
+    if (!inClass && ch === '/') {
+      while (i + 1 < source.length && /[a-zA-Z]/.test(source[i + 1])) i++;
+      return i;
+    }
+    if (ch === '\n') return slashIndex;
+  }
+  return slashIndex;
+}
+
+/**
+ * Find the matching closing delimiter (`)`, `}`, `]`), skipping string literals,
+ * template `${...}` interpolations, regex literals, and line/block comments.
+ */
+function findMatchingDelimiter(
+  source: string,
+  openIndex: number,
+  openChar: '(' | '{' | '[',
+  closeChar: ')' | '}' | ']',
+): number {
+  let depth = 0;
+  for (let i = openIndex; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipStringLiteral(source, i);
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i + 2);
+      if (nl === -1) return -1;
+      i = nl;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2);
+      if (end === -1) return -1;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '/' && canStartRegexLiteral(source, i)) {
+      const end = skipRegexLiteral(source, i);
+      if (end > i) {
+        i = end;
+        continue;
+      }
+    }
+    if (ch === openChar) depth++;
+    else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTopLevel(text: string, delimiter = ','): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let depthParen = 0;
+  let depthBrace = 0;
+  let depthBracket = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipStringLiteral(text, i);
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      const nl = text.indexOf('\n', i + 2);
+      if (nl === -1) break;
+      i = nl;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '(') depthParen++;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '{') depthBrace++;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    else if (ch === '[') depthBracket++;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === delimiter && depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
+ * Transform JS source outside string literals and comments, keeping strings and
+ * comments verbatim so identifiers inside quotes are never accidentally mutated.
+ */
+function mapOutsideStringsAndComments(source: string, transform: (chunk: string) => string): string {
+  let result = '';
+  let plainStart = 0;
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      result += transform(source.slice(plainStart, i));
+      const end = skipStringLiteral(source, i);
+      result += source.slice(i, end + 1);
+      plainStart = end + 1;
+      i = end;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      result += transform(source.slice(plainStart, i));
+      const nl = source.indexOf('\n', i + 2);
+      const end = nl === -1 ? source.length : nl;
+      result += source.slice(i, end);
+      plainStart = end;
+      i = end - 1;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      result += transform(source.slice(plainStart, i));
+      const endClose = source.indexOf('*/', i + 2);
+      const end = endClose === -1 ? source.length : endClose + 2;
+      result += source.slice(i, end);
+      plainStart = end;
+      i = end - 1;
+    }
+  }
+
+  result += transform(source.slice(plainStart));
+  return result;
+}
+
+function stripStringsAndComments(source: string): string {
+  let code = '';
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = skipStringLiteral(source, i);
+      code += ' ';
+      i = end;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i + 2);
+      if (nl === -1) break;
+      i = nl - 1;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const endClose = source.indexOf('*/', i + 2);
+      if (endClose === -1) break;
+      i = endClose + 1;
+      continue;
+    }
+    code += ch;
+  }
+  return code;
+}
+
+function hasIdentifierOutsideStringsAndComments(source: string, ident: string): boolean {
+  const re = new RegExp(`\\b${ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+  let found = false;
+  mapOutsideStringsAndComments(source, (chunk) => {
+    if (re.test(chunk)) found = true;
+    return chunk;
+  });
+  return found;
+}
+
+function hasNonCommentCode(source: string): boolean {
+  let code = '';
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i + 2);
+      if (nl === -1) break;
+      i = nl;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    code += ch;
+  }
+  return code.trim().length > 0;
+}
+
+interface ObjectEntry {
+  key: string;
+  rawKey: string;
+  value: string;
+}
+
+function parseObjectLiteralEntries(objText: string): ObjectEntry[] | null {
+  const trimmed = objText.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  const inner = trimmed.slice(1, -1);
+  const items = splitTopLevel(inner);
+  const entries: ObjectEntry[] = [];
+
+  for (const item of items) {
+    if (!item) continue;
+    if (item.startsWith('...')) return null;
+
+    let colonIdx = -1;
+    let depthParen = 0;
+    let depthBrace = 0;
+    let depthBracket = 0;
+    for (let i = 0; i < item.length; i++) {
+      const ch = item[i];
+      if (ch === "'" || ch === '"' || ch === '`') {
+        i = skipStringLiteral(item, i);
+        continue;
+      }
+      if (ch === '(') depthParen++;
+      else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+      else if (ch === '{') depthBrace++;
+      else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+      else if (ch === '[') depthBracket++;
+      else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+      else if (ch === ':' && depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+        colonIdx = i;
+        break;
+      }
+    }
+
+    if (colonIdx === -1) {
+      if (/^[A-Za-z_$][\w$]*$/.test(item)) {
+        entries.push({ key: item, rawKey: item, value: item });
+        continue;
+      }
+      return null;
+    }
+
+    const rawKey = item.slice(0, colonIdx).trim();
+    const value = item.slice(colonIdx + 1).trim();
+    const quotedMatch = rawKey.match(/^(['"])(.*)\1$/);
+    const key = quotedMatch ? quotedMatch[2] : rawKey;
+    if (!key || !value || rawKey.startsWith('[')) return null;
+    entries.push({ key, rawKey, value });
+  }
+
+  return entries;
+}
+
+function unquoteStringLiteral(expr: string): string | null {
+  const trimmed = expr.trim();
+  if (
+    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return null;
+}
+
+function formatObjectEntries(entries: Array<{ rawKey: string; value: string }>, multiline: boolean, baseIndent = ''): string {
+  if (entries.length === 0) return '{}';
+  if (!multiline) {
+    return `{ ${entries.map((e) => `${e.rawKey}: ${e.value}`).join(', ')} }`;
+  }
+  const innerIndent = `${baseIndent}  `;
+  const lines = entries.map((e) => {
+    const valLines = e.value.split(/\r?\n/);
+    if (valLines.length <= 1) {
+      return `${innerIndent}${e.rawKey}: ${e.value},`;
+    }
+    return `${innerIndent}${e.rawKey}: ${valLines.join('\n')},`;
+  });
+  return `{\n${lines.join('\n')}\n${baseIndent}}`;
+}
+
+function normalizeHeaderValue(valueExpr: string): string | null {
+  const trimmed = valueExpr.trim();
+  if (trimmed.startsWith('[')) {
+    if (!trimmed.endsWith(']')) return null;
+    const rawItems = splitTopLevel(trimmed.slice(1, -1));
+    const normalizedItems: string[] = [];
+    for (const item of rawItems) {
+      if (!item) continue;
+      if (item.startsWith('{') && item.endsWith('}')) {
+        const entries = parseObjectLiteralEntries(item);
+        if (!entries) return null;
+        const outEntries: Array<{ rawKey: string; value: string }> = [];
+        for (const e of entries) {
+          if (e.key === 'key' || e.key === 'value' || e.key === 'enabled') {
+            outEntries.push({ rawKey: e.rawKey, value: e.value });
+          } else if (e.key === 'disabled') {
+            if (e.value === 'true') outEntries.push({ rawKey: 'enabled', value: 'false' });
+            else if (e.value === 'false') outEntries.push({ rawKey: 'enabled', value: 'true' });
+            else outEntries.push({ rawKey: 'enabled', value: `!(${e.value})` });
+          }
+        }
+        normalizedItems.push(formatObjectEntries(outEntries, false));
+      } else {
+        normalizedItems.push(item);
+      }
+    }
+    const multiline = trimmed.includes('\n');
+    return multiline
+      ? `[\n${normalizedItems.map((it) => `    ${it}`).join(',\n')}\n  ]`
+      : `[${normalizedItems.join(', ')}]`;
+  }
+  return trimmed;
+}
+
+function headersSpecifyContentType(headersExpr: string | undefined): boolean {
+  if (!headersExpr) return false;
+  return /['"]content-type['"]/i.test(headersExpr);
+}
+
+function buildUrlEncodedExpression(urlencodedVal: string): string | null {
+  const trimmed = urlencodedVal.trim();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const items = splitTopLevel(trimmed.slice(1, -1));
+    const pairs: string[] = [];
+    for (const item of items) {
+      if (!item) continue;
+      const entries = parseObjectLiteralEntries(item);
+      if (!entries) {
+        return `new URLSearchParams((Array.isArray(${trimmed}) ? ${trimmed} : []).filter((p) => !p.disabled).map((p) => [String(p.key ?? ""), String(p.value ?? "")])).toString()`;
+      }
+      const disabledEntry = entries.find((e) => e.key === 'disabled');
+      if (disabledEntry?.value === 'true') continue;
+      const keyEntry = entries.find((e) => e.key === 'key');
+      const valEntry = entries.find((e) => e.key === 'value');
+      if (!keyEntry) return null;
+      const valExpr = valEntry ? valEntry.value : '""';
+      pairs.push(`[${keyEntry.value}, ${valExpr}]`);
+    }
+    return `new URLSearchParams([${pairs.join(', ')}]).toString()`;
+  }
+
+  return `new URLSearchParams((Array.isArray(${trimmed}) ? ${trimmed} : []).filter((p) => !p.disabled).map((p) => [String(p.key ?? ""), String(p.value ?? "")])).toString()`;
+}
+
+/**
+ * Normalize a Postman request object literal into Voiden's `VdSendRequestOptions`:
+ * - `url: { raw }` -> `url: raw`
+ * - `header` -> `headers`
+ * - `body: { mode: 'raw', raw }` -> `body: raw`
+ * - `body: { mode: 'urlencoded', urlencoded }` -> `body: new URLSearchParams(...).toString()` + `contentType`
+ */
+function normalizePostmanRequestObjectLiteral(objText: string, baseIndent = ''): string | null {
+  const entries = parseObjectLiteralEntries(objText);
+  if (!entries) return null;
+
+  const multiline = objText.includes('\n');
+  const normalizedEntries: Array<{ rawKey: string; value: string }> = [];
+  let headerExprForCtCheck: string | undefined;
+  let hasContentTypeField = false;
+  let inferredContentType: string | undefined;
+
+  for (const entry of entries) {
+    if (!ALLOWED_REQUEST_OBJECT_KEYS.has(entry.key)) {
+      return null;
+    }
+
+    if (entry.key === 'url') {
+      const urlVal = entry.value.trim();
+      if (urlVal.startsWith('{') && urlVal.endsWith('}')) {
+        const urlEntries = parseObjectLiteralEntries(urlVal);
+        const rawEntry = urlEntries?.find((u) => u.key === 'raw');
+        if (!rawEntry) return null;
+        normalizedEntries.push({ rawKey: 'url', value: rawEntry.value });
+      } else {
+        normalizedEntries.push({ rawKey: 'url', value: urlVal });
+      }
+      continue;
+    }
+
+    if (entry.key === 'header' || entry.key === 'headers') {
+      const normalizedHeader = normalizeHeaderValue(entry.value);
+      if (!normalizedHeader) return null;
+      headerExprForCtCheck = normalizedHeader;
+      normalizedEntries.push({ rawKey: 'headers', value: normalizedHeader });
+      continue;
+    }
+
+    if (entry.key === 'body') {
+      const bodyVal = entry.value.trim();
+      if (bodyVal.startsWith('{') && bodyVal.endsWith('}')) {
+        const bodyEntries = parseObjectLiteralEntries(bodyVal);
+        if (!bodyEntries) return null;
+        const modeEntry = bodyEntries.find((b) => b.key === 'mode');
+        if (!modeEntry) {
+          normalizedEntries.push({ rawKey: 'body', value: bodyVal });
+          continue;
+        }
+        const mode = unquoteStringLiteral(modeEntry.value);
+        if (mode === 'raw') {
+          const rawEntry = bodyEntries.find((b) => b.key === 'raw');
+          normalizedEntries.push({ rawKey: 'body', value: rawEntry ? rawEntry.value : '""' });
+          const optionsEntry = bodyEntries.find((b) => b.key === 'options');
+          if (optionsEntry && /language\s*:\s*['"]json['"]/.test(optionsEntry.value)) {
+            inferredContentType = '"application/json"';
+          }
+          continue;
+        }
+        if (mode === 'urlencoded') {
+          const urlencodedEntry = bodyEntries.find((b) => b.key === 'urlencoded');
+          if (!urlencodedEntry) return null;
+          const expr = buildUrlEncodedExpression(urlencodedEntry.value);
+          if (!expr) return null;
+          normalizedEntries.push({ rawKey: 'body', value: expr });
+          inferredContentType = '"application/x-www-form-urlencoded"';
+          continue;
+        }
+        return null;
+      }
+      normalizedEntries.push({ rawKey: 'body', value: bodyVal });
+      continue;
+    }
+
+    if (entry.key === 'contentType') hasContentTypeField = true;
+    normalizedEntries.push({ rawKey: entry.rawKey, value: entry.value });
+  }
+
+  if (inferredContentType && !hasContentTypeField && !headersSpecifyContentType(headerExprForCtCheck)) {
+    normalizedEntries.push({ rawKey: 'contentType', value: inferredContentType });
+  }
+
+  const formatted = formatObjectEntries(normalizedEntries, multiline, baseIndent);
+  if (hasForeignToken(stripStringsAndComments(formatted))) return null;
+  return formatted;
+}
+
+function normalizePostmanRequestArg(
+  rawArg: string,
+  baseIndent = '',
+): { expr: string; isInlineObject: boolean } | null {
+  const substituted = substituteKnownCalls(rawArg.trim());
+  if (!substituted) return null;
+
+  if (substituted.startsWith('{') && substituted.endsWith('}')) {
+    const normalized = normalizePostmanRequestObjectLiteral(substituted, baseIndent);
+    if (!normalized) return null;
+    return { expr: normalized, isInlineObject: true };
+  }
+
+  if (hasForeignToken(stripStringsAndComments(substituted))) return null;
+  return { expr: substituted, isInlineObject: false };
+}
+
+interface ParsedCallback {
+  errParam: string | null;
+  resParam: string | null;
+  bodyText: string;
+}
+
+function parseCallbackArg(rawCallback: string): ParsedCallback | null {
+  const trimmed = rawCallback.trim();
+  let paramsRaw = '';
+  let afterParams = '';
+
+  const arrowMatch = trimmed.match(/^(?:async\s+)?\(([^)]*)\)\s*=>\s*([\s\S]+)$/);
+  if (arrowMatch) {
+    paramsRaw = arrowMatch[1];
+    afterParams = arrowMatch[2].trim();
+  } else {
+    const fnMatch = trimmed.match(/^(?:async\s+)?function(?:\s+[A-Za-z_$][\w$]*)?\s*\(([^)]*)\)\s*([\s\S]+)$/);
+    if (!fnMatch) return null;
+    paramsRaw = fnMatch[1];
+    afterParams = fnMatch[2].trim();
+  }
+
+  const params = paramsRaw.trim() ? paramsRaw.split(',').map((p) => p.trim()) : [];
+  if (params.length > 2) return null;
+  for (const p of params) {
+    if (!/^[A-Za-z_$][\w$]*$/.test(p)) return null;
+  }
+
+  let bodyText = afterParams;
+  if (afterParams.startsWith('{')) {
+    const closeIdx = findMatchingDelimiter(afterParams, 0, '{', '}');
+    if (closeIdx === -1 || afterParams.slice(closeIdx + 1).trim() !== '') return null;
+    bodyText = afterParams.slice(1, closeIdx);
+  }
+
+  return {
+    errParam: params[0] ?? null,
+    resParam: params[1] ?? null,
+    bodyText,
+  };
+}
+
+/**
+ * Translate Postman response accesses on the callback's response variable (`res`)
+ * into Voiden's `ScriptResponse` fields. Rejects unsupported Postman `Response`
+ * / header-list methods so we never emit broken runtime calls.
+ */
+function substituteCallbackResponseMembers(source: string, resParam: string | null): string | null {
+  if (!resParam) return source;
+  const escaped = resParam.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  let unsupported = false;
+  const checkUnsupported = (chunk: string) => {
+    const unsupportedRe = new RegExp(
+      `\\b${escaped}\\.(?:headers\\.(?:has|all|add|remove|upsert|each|map|filter|toObject|getHeaders)\\b|cookies\\.|reason\\s*\\(|size\\s*\\(|stream\\s*\\(|dataURI\\s*\\(|to\\b)`,
+    );
+    if (unsupportedRe.test(chunk)) unsupported = true;
+    return chunk;
+  };
+  mapOutsideStringsAndComments(source, checkUnsupported);
+  if (unsupported) return null;
+
+  let withHeaders = source;
+  const headerGetRe = new RegExp(`\\b${escaped}\\.headers\\.get\\s*\\(`, 'g');
+  let searchPos = 0;
+  let built = '';
+  for (;;) {
+    headerGetRe.lastIndex = searchPos;
+    const m = headerGetRe.exec(withHeaders);
+    if (!m) {
+      built += withHeaders.slice(searchPos);
+      break;
+    }
+    const callIdx = m.index;
+    if (isInsideStringOrComment(withHeaders, callIdx)) {
+      built += withHeaders.slice(searchPos, headerGetRe.lastIndex);
+      searchPos = headerGetRe.lastIndex;
+      continue;
+    }
+    const openIdx = callIdx + m[0].length - 1;
+    const closeIdx = findMatchingDelimiter(withHeaders, openIdx, '(', ')');
+    if (closeIdx === -1) return null;
+    const innerArg = withHeaders.slice(openIdx + 1, closeIdx).trim();
+    built += withHeaders.slice(searchPos, callIdx);
+    built += `${resParam}.headers[${innerArg}]`;
+    searchPos = closeIdx + 1;
+  }
+  withHeaders = built;
+
+  const jsonTextRe = new RegExp(`\\b${escaped}\\.(?:json|text)\\s*\\(\\s*\\)`, 'g');
+  const propMap: Record<string, string> = {
+    code: 'status',
+    status: 'statusText',
+    responseTime: 'time',
+    responseSize: 'size',
+  };
+  const propRe = new RegExp(`\\b${escaped}\\.(code|status|responseTime|responseSize)\\b`, 'g');
+
+  return mapOutsideStringsAndComments(withHeaders, (chunk) =>
+    chunk
+      .replace(jsonTextRe, `${resParam}.body`)
+      .replace(propRe, (_, prop) => `${resParam}.${propMap[prop] ?? prop}`),
+  );
+}
+
+function isInsideStringOrComment(source: string, targetIndex: number): boolean {
+  for (let i = 0; i < targetIndex; i++) {
+    const ch = source[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = skipStringLiteral(source, i);
+      if (end >= targetIndex) return true;
+      i = end;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i + 2);
+      const end = nl === -1 ? source.length : nl;
+      if (end > targetIndex) return true;
+      i = end;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const close = source.indexOf('*/', i + 2);
+      const end = close === -1 ? source.length : close + 1;
+      if (end >= targetIndex) return true;
+      i = end;
+    }
+  }
+  return false;
+}
+
+interface ErrGuardExtraction {
+  errBlock: string;
+  successBlock: string;
+}
+
+function matchErrCondition(condition: string, errParam: string): 'if_err' | 'if_not_err' | null {
+  const c = condition.trim();
+  const escaped = errParam.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (
+    new RegExp(`^${escaped}$`).test(c) ||
+    new RegExp(`^Boolean\\(\\s*${escaped}\\s*\\)$`).test(c) ||
+    new RegExp(`^${escaped}\\s*!==?\\s*(?:null|undefined)$`).test(c) ||
+    new RegExp(`^(?:null|undefined)\\s*!==?\\s*${escaped}$`).test(c)
+  ) {
+    return 'if_err';
+  }
+  if (
+    new RegExp(`^!\\s*${escaped}$`).test(c) ||
+    new RegExp(`^!\\s*Boolean\\(\\s*${escaped}\\s*\\)$`).test(c) ||
+    new RegExp(`^${escaped}\\s*===?\\s*(?:null|undefined)$`).test(c) ||
+    new RegExp(`^(?:null|undefined)\\s*===?\\s*${escaped}$`).test(c)
+  ) {
+    return 'if_not_err';
+  }
+  return null;
+}
+
+function readNextStatementEnd(source: string, start: number): number {
+  let depthParen = 0;
+  let depthBrace = 0;
+  let depthBracket = 0;
+  for (let i = start; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipStringLiteral(source, i);
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i + 2);
+      if (nl === -1) return source.length;
+      i = nl - 1;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2);
+      if (end === -1) return source.length;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '(') depthParen++;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '{') depthBrace++;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    else if (ch === '[') depthBracket++;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+      if (ch === ';') return i + 1;
+      if (ch === '\n') {
+        const rest = source.slice(i + 1).trimStart();
+        if (!rest.startsWith('.')) return i + 1;
+      }
+    }
+  }
+  return source.length;
+}
+
+function skipLeadingSpaceAndComments(source: string, pos: number): number {
+  let i = pos;
+  while (i < source.length) {
+    if (/\s/.test(source[i])) { i++; continue; }
+    if (source[i] === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i + 2);
+      if (nl === -1) return source.length;
+      i = nl + 1;
+      continue;
+    }
+    if (source[i] === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2);
+      if (end === -1) return source.length;
+      i = end + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function extractLeadingErrGuard(bodyText: string, errParam: string): ErrGuardExtraction | null {
+  const start = skipLeadingSpaceAndComments(bodyText, 0);
+  const leadingPrefix = bodyText.slice(0, start).trim();
+  const afterLead = bodyText.slice(start);
+
+  const ifMatch = afterLead.match(/^if\s*\(/);
+  if (!ifMatch) {
+    return {
+      errBlock: bodyText,
+      successBlock: '',
+    };
+  }
+
+  const openParen = ifMatch[0].length - 1;
+  const closeParen = findMatchingDelimiter(afterLead, openParen, '(', ')');
+  if (closeParen === -1) return null;
+
+  const condition = afterLead.slice(openParen + 1, closeParen);
+  const guardKind = matchErrCondition(condition, errParam);
+  if (!guardKind) return null;
+
+  const afterCondIdx = skipLeadingSpaceAndComments(afterLead, closeParen + 1);
+  let thenBody = '';
+  let afterThenIdx = afterCondIdx;
+  if (afterLead[afterCondIdx] === '{') {
+    const closeBrace = findMatchingDelimiter(afterLead, afterCondIdx, '{', '}');
+    if (closeBrace === -1) return null;
+    thenBody = afterLead.slice(afterCondIdx + 1, closeBrace);
+    afterThenIdx = closeBrace + 1;
+  } else {
+    const stmtEnd = readNextStatementEnd(afterLead, afterCondIdx);
+    thenBody = afterLead.slice(afterCondIdx, stmtEnd);
+    afterThenIdx = stmtEnd;
+  }
+
+  const afterElseCheckIdx = skipLeadingSpaceAndComments(afterLead, afterThenIdx);
+  let elseBody = '';
+  let afterGuardIdx = afterThenIdx;
+  if (/^else\b/.test(afterLead.slice(afterElseCheckIdx))) {
+    const afterElseKw = skipLeadingSpaceAndComments(afterLead, afterElseCheckIdx + 4);
+    if (/^if\b/.test(afterLead.slice(afterElseKw))) return null;
+    if (afterLead[afterElseKw] === '{') {
+      const closeElse = findMatchingDelimiter(afterLead, afterElseKw, '{', '}');
+      if (closeElse === -1) return null;
+      elseBody = afterLead.slice(afterElseKw + 1, closeElse);
+      afterGuardIdx = closeElse + 1;
+    } else {
+      const stmtEnd = readNextStatementEnd(afterLead, afterElseKw);
+      elseBody = afterLead.slice(afterElseKw, stmtEnd);
+      afterGuardIdx = stmtEnd;
+    }
+  }
+
+  const trailing = afterLead.slice(afterGuardIdx);
+  const prependPrefix = (text: string) =>
+    leadingPrefix && hasNonCommentCode(text) ? `${leadingPrefix}\n${text.trim()}` : text.trim();
+
+  if (guardKind === 'if_err') {
+    return {
+      errBlock: thenBody.trim(),
+      successBlock: prependPrefix([elseBody.trim(), trailing.trim()].filter(Boolean).join('\n')),
+    };
+  }
+
+  return {
+    errBlock: elseBody.trim(),
+    successBlock: prependPrefix([thenBody.trim(), trailing.trim()].filter(Boolean).join('\n')),
+  };
+}
+
+function stripTrailingBareReturn(errBlock: string): string {
+  const lines = errBlock.split(/\r?\n/);
+  const filtered: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    const restHasCode = lines.slice(i + 1).some((l) => l.trim() !== '' && !l.trim().startsWith('//'));
+    if (!restHasCode) {
+      if (/^return\s*;?$/.test(t)) {
+        continue;
+      }
+      const retExprMatch = t.match(/^return\s+([\s\S]+)$/);
+      if (retExprMatch) {
+        filtered.push(retExprMatch[1]);
+        continue;
+      }
+    }
+    filtered.push(lines[i]);
+  }
+  return filtered.join('\n').trim();
+}
+
+const DISALLOWED_CALLBACK_CONTROL_RE = /\b(if|else|for|while|do|switch|try|catch|finally|throw|with|function|class|return)\b|=>/;
+
+/**
+ * Translate statements inside a `pm.sendRequest` callback branch (`try` or `catch`)
+ * using strict statement validation: allows comments, `pm.test`, Chai/Voiden assertions,
+ * `voiden.*` mutations/calls, `const`/`let`/`var` declarations, and plain assignments.
+ * Returns `null` if any unsupported construct or remaining `pm.*` token is found.
+ */
+function translateCallbackBranch(branchCode: string): string[] | null {
+  const trimmedBranch = branchCode.trim();
+  if (!trimmedBranch) return [];
+
+  const substituted = substituteKnownCalls(trimmedBranch);
+  const rawLines = joinChainedMethodLines(substituted.split(/\r?\n/));
+  const out: string[] = [];
+  let inTestBlock = false;
+  let currentTestName: string | null = null;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (trimmed === '') { out.push(''); continue; }
+    if (trimmed.startsWith('//')) { out.push(trimmed); continue; }
+
+    if (braceDepth > 0 || parenDepth > 0 || bracketDepth > 0) {
+      const codeOnly = stripStringsAndComments(trimmed);
+      if (hasForeignToken(codeOnly) || DISALLOWED_CALLBACK_CONTROL_RE.test(codeOnly)) return null;
+      out.push(trimmed);
+      updateNestingDepths(trimmed, (dB, dP, dK) => {
+        braceDepth += dB;
+        parenDepth += dP;
+        bracketDepth += dK;
+      });
+      continue;
+    }
+
+    if (!inTestBlock) {
+      const openMatch = trimmed.match(TEST_OPEN_RE);
+      if (openMatch) { inTestBlock = true; currentTestName = openMatch[2]; continue; }
+    }
+    if (inTestBlock && TEST_CLOSE_RE.test(trimmed)) { inTestBlock = false; currentTestName = null; continue; }
+
+    const translatedLine = translateSingleStatement(trimmed, currentTestName);
+    if (translatedLine !== null) {
+      for (const piece of translatedLine.split('\n')) {
+        out.push(piece);
+      }
+      continue;
+    }
+
+    const codeOnly = stripStringsAndComments(trimmed);
+    if (hasForeignToken(codeOnly)) return null;
+    if (/\bpm\.\w|\bpm\.test\(|\bpm\.expect\(/.test(codeOnly)) return null;
+    if (DISALLOWED_CALLBACK_CONTROL_RE.test(codeOnly)) return null;
+
+    const isAllowed =
+      /^voiden\.[A-Za-z_.$[\]"']+\s*(\(|=)/.test(codeOnly) ||
+      /^(?:const|let|var)\s+/.test(codeOnly) ||
+      /^[A-Za-z_$][\w$.[\]]*\s*=(?!=)/.test(codeOnly);
+    if (!isAllowed) return null;
+
+    out.push(trimmed);
+    updateNestingDepths(trimmed, (dB, dP, dK) => {
+      braceDepth += dB;
+      parenDepth += dP;
+      bracketDepth += dK;
+    });
+  }
+
+  if (inTestBlock || braceDepth !== 0 || parenDepth !== 0 || bracketDepth !== 0) return null;
+  return out;
+}
+
+function updateNestingDepths(line: string, apply: (dBrace: number, dParen: number, dBracket: number) => void): void {
+  let dBrace = 0;
+  let dParen = 0;
+  let dBracket = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipStringLiteral(line, i);
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') break;
+    if (ch === '/' && line[i + 1] === '*') {
+      const end = line.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '{') dBrace++;
+    else if (ch === '}') dBrace--;
+    else if (ch === '(') dParen++;
+    else if (ch === ')') dParen--;
+    else if (ch === '[') dBracket++;
+    else if (ch === ']') dBracket--;
+  }
+  apply(dBrace, dParen, dBracket);
+}
+
+function indentLines(lines: string[], prefix: string): string[] {
+  return lines.map((line) => (line === '' ? '' : `${prefix}${line}`));
+}
+
+interface TranslatedSendRequest {
+  code: string;
+  normalizedVarDecl?: { varName: string; normalizedExpr: string };
+}
+
+function translateSendRequestCall(
+  argsText: string,
+  declaredInlineRequests: Map<string, { start: number; end: number; valueText: string; isConst: boolean; varName: string }>,
+  declaredTopLevelNames: Set<string>,
+): TranslatedSendRequest | null {
+  const args = splitTopLevel(argsText);
+  if (args.length < 1 || args.length > 2) return null;
+
+  let reqExpr: string;
+  let normalizedVarDecl: { varName: string; normalizedExpr: string } | undefined;
+
+  const rawArg0 = args[0].trim();
+  if (/^[A-Za-z_$][\w$]*$/.test(rawArg0) && declaredInlineRequests.has(rawArg0)) {
+    const decl = declaredInlineRequests.get(rawArg0)!;
+    const norm = normalizePostmanRequestArg(decl.valueText);
+    if (!norm) return null;
+    reqExpr = rawArg0;
+    normalizedVarDecl = { varName: decl.varName, normalizedExpr: norm.expr };
+  } else {
+    const norm = normalizePostmanRequestArg(rawArg0);
+    if (!norm) return null;
+    reqExpr = norm.expr;
+  }
+
+  if (args.length === 1) {
+    return {
+      code: `await voiden.sendRequest(${reqExpr});`,
+      normalizedVarDecl,
+    };
+  }
+
+  const parsedCb = parseCallbackArg(args[1]);
+  if (!parsedCb) return null;
+
+  const { errParam, resParam, bodyText } = parsedCb;
+  const errUsed = Boolean(errParam && hasIdentifierOutsideStringsAndComments(bodyText, errParam));
+  const resUsed = Boolean(resParam && hasIdentifierOutsideStringsAndComments(bodyText, resParam));
+  const callExpr = `await voiden.sendRequest(${reqExpr});`;
+
+  if (!errUsed) {
+    const rewrittenSuccess = substituteCallbackResponseMembers(bodyText, resParam);
+    if (rewrittenSuccess === null) return null;
+    const translatedLines = translateCallbackBranch(rewrittenSuccess);
+    if (translatedLines === null) return null;
+
+    const headLine = resParam && resUsed ? `const ${resParam} = ${callExpr}` : callExpr;
+    const allLines = [headLine, ...translatedLines];
+
+    if (resParam && resUsed && declaredTopLevelNames.has(resParam)) {
+      return {
+        code: ['{', ...indentLines(allLines, '  '), '}'].join('\n'),
+        normalizedVarDecl,
+      };
+    }
+    if (resParam && resUsed) {
+      declaredTopLevelNames.add(resParam);
+    }
+
+    return {
+      code: allLines.join('\n'),
+      normalizedVarDecl,
+    };
+  }
+
+  const extracted = extractLeadingErrGuard(bodyText, errParam!);
+  if (!extracted) return null;
+
+  if (resParam && hasIdentifierOutsideStringsAndComments(extracted.errBlock, resParam)) {
+    return null;
+  }
+  if (hasIdentifierOutsideStringsAndComments(extracted.successBlock, errParam!)) {
+    return null;
+  }
+
+  const rewrittenSuccess = substituteCallbackResponseMembers(extracted.successBlock, resParam);
+  if (rewrittenSuccess === null) return null;
+
+  const cleanedErrBlock = stripTrailingBareReturn(extracted.errBlock);
+  const translatedSuccess = translateCallbackBranch(rewrittenSuccess);
+  const translatedErr = translateCallbackBranch(cleanedErrBlock);
+  if (translatedSuccess === null || translatedErr === null) return null;
+
+  const tryHead = resParam && resUsed ? `const ${resParam} = ${callExpr}` : callExpr;
+  const tryBody = [tryHead, ...translatedSuccess];
+  const catchBody = translatedErr.some((l) => l.trim() !== '') ? translatedErr : ['// ignored error'];
+
+  return {
+    code: [
+      'try {',
+      ...indentLines(tryBody, '  '),
+      `} catch (${errParam}) {`,
+      ...indentLines(catchBody, '  '),
+      '}',
+    ].join('\n'),
+    normalizedVarDecl,
+  };
+}
+
+function findStatementSendRequestSpans(
+  source: string,
+): Array<{ start: number; end: number; argsText: string }> | null {
+  const spans: Array<{ start: number; end: number; argsText: string }> = [];
+  const callRe = /\bpm\.sendRequest\s*\(/g;
+  let pos = 0;
+
+  for (;;) {
+    callRe.lastIndex = pos;
+    const match = callRe.exec(source);
+    if (!match) break;
+
+    const idx = match.index;
+    if (isInsideStringOrComment(source, idx)) {
+      pos = callRe.lastIndex;
+      continue;
+    }
+
+    let leftCursor = idx - 1;
+    while (leftCursor >= 0 && (source[leftCursor] === ' ' || source[leftCursor] === '\t')) {
+      leftCursor--;
+    }
+    if (leftCursor >= 0 && !'\n\r;{'.includes(source[leftCursor])) {
+      return null;
+    }
+
+    const openParen = idx + match[0].length - 1;
+    const closeParen = findMatchingDelimiter(source, openParen, '(', ')');
+    if (closeParen === -1) return null;
+
+    let stmtEnd = closeParen + 1;
+    while (stmtEnd < source.length && (source[stmtEnd] === ' ' || source[stmtEnd] === '\t')) {
+      stmtEnd++;
+    }
+    if (source[stmtEnd] === ';') {
+      stmtEnd++;
+    } else {
+      const restOfLine = source.slice(stmtEnd).split(/\r?\n/)[0].trim();
+      if (restOfLine && !restOfLine.startsWith('//')) {
+        return null;
+      }
+    }
+
+    spans.push({
+      start: idx,
+      end: stmtEnd,
+      argsText: source.slice(openParen + 1, closeParen),
+    });
+    pos = stmtEnd;
+  }
+
+  return spans;
+}
+
+function collectTopLevelObjectDeclarations(
+  source: string,
+): Map<string, { start: number; end: number; valueText: string; isConst: boolean; varName: string }> {
+  const map = new Map<string, { start: number; end: number; valueText: string; isConst: boolean; varName: string }>();
+  const declRe = /(?:^|[\n\r;])\s*(const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\{/g;
+  let pos = 0;
+
+  for (;;) {
+    declRe.lastIndex = pos;
+    const match = declRe.exec(source);
+    if (!match) break;
+
+    const openBraceIdx = match.index + match[0].length - 1;
+    if (isInsideStringOrComment(source, openBraceIdx)) {
+      pos = declRe.lastIndex;
+      continue;
+    }
+
+    const closeBraceIdx = findMatchingDelimiter(source, openBraceIdx, '{', '}');
+    if (closeBraceIdx === -1) {
+      pos = declRe.lastIndex;
+      continue;
+    }
+
+    map.set(match[2], {
+      start: openBraceIdx,
+      end: closeBraceIdx + 1,
+      valueText: source.slice(openBraceIdx, closeBraceIdx + 1),
+      isConst: match[1] === 'const',
+      varName: match[2],
+    });
+    pos = closeBraceIdx + 1;
+  }
+
+  return map;
+}
 
 /**
  * Apply all the direct pm.* → voiden.* substitutions that are safe anywhere
@@ -341,14 +1455,84 @@ function joinChainedMethodLines(lines: string[]): string[] {
   return joined;
 }
 
+function translateSingleStatement(trimmed: string, testName: string | null): string | null {
+  return (
+    translateStatusShorthand(trimmed, testName) ??
+    translateJsonShorthand(trimmed, testName) ??
+    translatePropertyStatement(trimmed, testName) ??
+    translateWithinStatement(trimmed, testName) ??
+    translateMatchStatement(trimmed, testName) ??
+    translateExistenceStatement(trimmed, testName) ??
+    translateTypeofStatement(trimmed, testName) ??
+    translateLengthOfStatement(trimmed, testName) ??
+    translateOneOfStatement(trimmed, testName) ??
+    translateCloseToStatement(trimmed, testName) ??
+    translateExpectStatement(trimmed, testName)
+  );
+}
+
 /**
- * Translate a full script. Returns { body, safe: true } with a live
- * voiden.*-only script when every line resolved; { safe: false } (body is
- * the original untouched text) when anything was unrecognized, signaling
- * the caller to fall back to the commented-out rendering instead.
+ * Translate a Postman pre-request/test script into Voiden's `voiden.*` scripting API.
+ * Returns `{ body, safe: true }` with a live `voiden.*` script when every statement resolves;
+ * `{ body: rawScript, safe: false }` when anything was unrecognized, signaling the caller
+ * to fall back to the commented-out rendering instead.
+ *
+ * @param rawScript Raw Postman pre-request or test script text.
+ * @returns Translated script text and safety flag (`true` if 100% translated).
+ * @example
+ * const { body, safe } = translatePostmanScript('pm.environment.set("id", pm.response.json().id);');
  */
 export function translatePostmanScript(rawScript: string): { body: string; safe: boolean } {
-  const substituted = substituteKnownCalls(rawScript);
+  const sendSpans = findStatementSendRequestSpans(rawScript);
+  if (sendSpans === null) {
+    return { body: rawScript, safe: false };
+  }
+
+  let preprocessed = rawScript;
+  if (sendSpans.length > 0) {
+    const objectDecls = collectTopLevelObjectDeclarations(rawScript);
+    const declaredTopLevelNames = new Set<string>();
+    const replacements: Array<{ start: number; end: number; text: string }> = [];
+
+    for (const span of sendSpans) {
+      const translated = translateSendRequestCall(span.argsText, objectDecls, declaredTopLevelNames);
+      if (!translated) {
+        return { body: rawScript, safe: false };
+      }
+      if (translated.normalizedVarDecl) {
+        const decl = objectDecls.get(translated.normalizedVarDecl.varName);
+        if (decl && decl.end < span.start) {
+          replacements.push({
+            start: decl.start,
+            end: decl.end,
+            text: translated.normalizedVarDecl.normalizedExpr,
+          });
+        }
+      }
+      replacements.push({ start: span.start, end: span.end, text: translated.code });
+    }
+
+    const uniqueByStart = new Map<number, { start: number; end: number; text: string }>();
+    for (const r of replacements) {
+      const existing = uniqueByStart.get(r.start);
+      if (!existing) {
+        uniqueByStart.set(r.start, r);
+      } else if (existing.end !== r.end || existing.text !== r.text) {
+        return { body: rawScript, safe: false };
+      }
+    }
+    const ordered = Array.from(uniqueByStart.values()).sort((a, b) => b.start - a.start);
+    for (let i = 0; i < ordered.length - 1; i++) {
+      if (ordered[i + 1].end > ordered[i].start) {
+        return { body: rawScript, safe: false };
+      }
+    }
+    for (const r of ordered) {
+      preprocessed = `${preprocessed.slice(0, r.start)}${r.text}${preprocessed.slice(r.end)}`;
+    }
+  }
+
+  const substituted = substituteKnownCalls(preprocessed);
   const lines = joinChainedMethodLines(substituted.split(/\r?\n/));
   const out: string[] = [];
   let inTestBlock = false;
@@ -367,38 +1551,8 @@ export function translatePostmanScript(rawScript: string): { body: string; safe:
     }
     if (inTestBlock && TEST_CLOSE_RE.test(trimmed)) { inTestBlock = false; currentTestName = null; continue; } // drop closing });
 
-    const statusLine = translateStatusShorthand(trimmed, currentTestName);
-    if (statusLine) { out.push(statusLine); continue; }
-
-    const jsonLine = translateJsonShorthand(trimmed, currentTestName);
-    if (jsonLine) { out.push(jsonLine); continue; }
-
-    const propertyLine = translatePropertyStatement(trimmed, currentTestName);
-    if (propertyLine) { out.push(propertyLine); continue; }
-
-    const withinLine = translateWithinStatement(trimmed, currentTestName);
-    if (withinLine) { out.push(withinLine); continue; }
-
-    const matchLine = translateMatchStatement(trimmed, currentTestName);
-    if (matchLine) { out.push(matchLine); continue; }
-
-    const existenceLine = translateExistenceStatement(trimmed, currentTestName);
-    if (existenceLine) { out.push(existenceLine); continue; }
-
-    const typeofLine = translateTypeofStatement(trimmed, currentTestName);
-    if (typeofLine) { out.push(typeofLine); continue; }
-
-    const lengthOfLine = translateLengthOfStatement(trimmed, currentTestName);
-    if (lengthOfLine) { out.push(lengthOfLine); continue; }
-
-    const oneOfLine = translateOneOfStatement(trimmed, currentTestName);
-    if (oneOfLine) { out.push(oneOfLine); continue; }
-
-    const closeToLine = translateCloseToStatement(trimmed, currentTestName);
-    if (closeToLine) { out.push(closeToLine); continue; }
-
-    const expectLine = translateExpectStatement(trimmed, currentTestName);
-    if (expectLine) { out.push(expectLine); continue; }
+    const translatedLine = translateSingleStatement(trimmed, currentTestName);
+    if (translatedLine) { out.push(translatedLine); continue; }
 
     // Anything with no remaining foreign token (pm.*, still-open test(/expect() calls)
     // is already fully substituted plain JS / voiden.* — safe to keep as-is.
