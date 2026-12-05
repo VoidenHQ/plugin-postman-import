@@ -246,10 +246,10 @@ function detectGraphqlOperationType(query: string): "query" | "mutation" | "subs
  * Convert a Postman pre-request/test script into a Voiden pre_script/
  * post_script block. Tries translatePostmanScript() first — if every line
  * resolves to a recognized safe pattern (variable get/set, response/request
- * field access, and simple `expect(...).to.<matcher>(...)` assertions), the
+ * field access, simple `pm.sendRequest(...)` calls, and simple `expect(...).to.<matcher>(...)` assertions), the
  * script ships live, translated into voiden.* calls. Otherwise (anything
- * unrecognized — control flow, pm.sendRequest, an unsupported chai matcher,
- * ...) it falls back to the original behavior: commented out in full, for
+ * unrecognized — general control flow, an unsupported chai matcher,
+ * or unsupported `pm.*` APIs) it falls back to the original behavior: commented out in full, for
  * manual review, since a partial/guessed translation is worse than none.
  */
 function buildScriptBlock(type: "pre_script" | "post_script", exec: string[] | string | undefined): any | null {
