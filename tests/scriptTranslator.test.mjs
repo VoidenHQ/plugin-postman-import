@@ -248,7 +248,7 @@ test("falls back to { safe: false } when unsupported constructs or unknown pm.* 
     });`,
     // Unknown pm.* API inside callback
     `pm.sendRequest("https://api.example.com", (err, res) => {
-      pm.environment.unset("OLD_TOKEN");
+      pm.environment.replaceIn("OLD_TOKEN");
     });`,
     // Unknown pm.* API inside request headers
     `pm.sendRequest({
@@ -288,4 +288,52 @@ test("falls back to { safe: false } when unsupported constructs or unknown pm.* 
     assert.equal(res.safe, false, `Expected safe: false for:\n${script}`);
     assert.equal(res.body, script);
   }
+});
+
+test("translates unset and clear for every variable scope", () => {
+  const script = [
+    `pm.environment.unset("token");`,
+    `pm.collectionVariables.unset("a");`,
+    `pm.globals.unset("b");`,
+    `pm.variables.unset("c");`,
+    `pm.environment.clear();`,
+    `pm.variables.clear();`,
+  ].join("\n");
+  const result = translatePostmanScript(script);
+  assert.equal(result.safe, true);
+  assert.equal(result.body, [
+    `voiden.variables.unset("token");`,
+    `voiden.variables.unset("a");`,
+    `voiden.variables.unset("b");`,
+    `voiden.variables.unset("c");`,
+    `voiden.variables.clear();`,
+    `voiden.variables.clear();`,
+  ].join("\n"));
+  assertCompilesAsScript(result.body);
+});
+
+test("translates pm.request.headers.remove", () => {
+  const script = `pm.request.headers.remove("X-Debug");`;
+  const result = translatePostmanScript(script);
+  assert.equal(result.safe, true);
+  assert.equal(result.body, `voiden.request.headers.remove("X-Debug");`);
+  assertCompilesAsScript(result.body);
+});
+
+test("translates unset inside a condition", () => {
+  const script = `if (pm.environment.get("token")) { pm.environment.unset("token"); }`;
+  const result = translatePostmanScript(script);
+  assert.equal(result.safe, true);
+  assert.equal(result.body, `if (voiden.variables.get("token")) { voiden.variables.unset("token"); }`);
+});
+
+test("translates unset inside a pm.sendRequest callback", () => {
+  const script = `pm.sendRequest("https://api.example.com", (err, res) => {
+  pm.environment.unset("OLD_TOKEN");
+});`;
+  const result = translatePostmanScript(script);
+  assert.equal(result.safe, true);
+  assert.match(result.body, /voiden\.variables\.unset\("OLD_TOKEN"\)/);
+  assert.doesNotMatch(result.body, /pm\./);
+  assertCompilesAsScript(result.body);
 });
