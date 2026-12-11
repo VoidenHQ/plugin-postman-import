@@ -1194,6 +1194,8 @@ function substituteKnownCalls(text: string): string {
   for (const scope of PM_VAR_SCOPES) {
     out = out.replace(new RegExp(`pm\\.${scope}\\.set\\(`, 'g'), 'voiden.variables.set(');
     out = out.replace(new RegExp(`pm\\.${scope}\\.get\\(`, 'g'), 'voiden.variables.get(');
+    out = out.replace(new RegExp(`pm\\.${scope}\\.unset\\(`, 'g'), 'voiden.variables.unset(');
+    out = out.replace(new RegExp(`pm\\.${scope}\\.clear\\(`, 'g'), 'voiden.variables.clear(');
   }
   out = out.replace(/pm\.response\.json\(\)/g, 'voiden.response.body');
   out = out.replace(/pm\.response\.text\(\)/g, 'voiden.response.body');
@@ -1203,6 +1205,7 @@ function substituteKnownCalls(text: string): string {
   out = out.replace(/pm\.response\.responseSize\b/g, 'voiden.response.size');
   out = out.replace(/pm\.response\.headers\.get\((.+?)\)/g, 'voiden.response.headers[$1]');
   out = out.replace(/pm\.request\.headers\.add\(/g, 'voiden.request.headers.push(');
+  out = out.replace(/pm\.request\.headers\.remove\(/g, 'voiden.request.headers.remove(');
   out = out.replace(/pm\.request\.url\b/g, 'voiden.request.url');
   out = out.replace(/pm\.request\.method\b/g, 'voiden.request.method');
   out = out.replace(/pm\.request\.body\.raw\b/g, 'voiden.request.body');

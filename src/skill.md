@@ -134,7 +134,7 @@ This is the complete API — not a subset — so you have full context for what 
 | `voiden.assert(actual, operator, expected, message?)` | — | — | Records one structured assertion — see the full operator table below |
 | `voiden.cancel()` | — | — | Cancels the pending request — pre_script only |
 
-There is no `voiden.request.cookies`, no test-grouping/iteration/visualizer objects, and no `unset`/`remove`/`clear` operations on variables or headers — only get/set, push, and `voiden.sendRequest()`. Keep this in mind when deciding whether a `pm.*` call has a real target: if it isn't in the table above, it doesn't exist in `voiden.*`, full stop — don't approximate it onto something adjacent unless a specific row below says to.
+There is no `voiden.request.cookies` and no test-grouping/iteration/visualizer objects. Variables support get/set/unset/clear, request headers support push/remove, and `voiden.sendRequest()` is available. Keep this in mind when deciding whether a `pm.*` call has a real target: if it isn't in the table above, it doesn't exist in `voiden.*`, full stop — don't approximate it onto something adjacent unless a specific row below says to.
 
 #### voiden.assert — every operator, and which Chai matcher(s) reach it
 
@@ -165,6 +165,9 @@ Two matchers have no single operator and expand into **two** `voiden.assert` cal
 | `pm.response.responseTime` / `.responseSize` | `voiden.response.time` / `.size` | |
 | `pm.response.headers.get(name)` | `voiden.response.headers[name]` | |
 | `pm.request.headers.add(...)`, `.url`, `.method`, `.body.raw` | `voiden.request.headers.push(...)`, `.url`, `.method`, `.body` | |
+| `pm.request.headers.remove(name)` | `voiden.request.headers.remove(name)` | Removes every header with that name, case-insensitive. |
+| `pm.environment`/`collectionVariables`/`globals`/`variables`.`unset(key)` | `voiden.variables.unset(key)` | Same scope collapse as get/set. |
+| `pm.environment`/`collectionVariables`/`globals`/`variables`.`clear()` | `voiden.variables.clear()` | Clears **all** runtime variables, because Voiden has one store. Environment files are not touched. |
 | `pm.sendRequest(urlOrOpts, (err, res) => { ... })` | `const res = await voiden.sendRequest(...)` (or `try { ... } catch (err) { ... }` when `err` is referenced / guarded by `if (err)`) | Inline request objects normalize `header` → `headers`, `body: { mode: 'raw', raw }` → `body: raw`, `body: { mode: 'urlencoded', urlencoded }` → `new URLSearchParams(...).toString()` + `contentType`, and `url: { raw }` → `url`. Inside callbacks, `res.code` → `res.status`, `res.status` → `res.statusText`, `res.json()`/`.text()` → `res.body`, `res.headers.get(h)` → `res.headers[h]`, `res.responseTime` → `res.time`, and `res.responseSize` → `res.size`. Falls back to commented-out if unsupported control flow, `formdata` bodies, or unknown `pm.*` calls appear inside the callback. |
 | `console.log(...)` | `voiden.log(...)` | |
 
@@ -203,7 +206,7 @@ Two matchers have no single operator and expand into **two** `voiden.assert` cal
 | `.to.be.instanceOf(SomeClass)` / `.to.respondTo(...)` / `.to.satisfy(fn)` | No class registry or predicate-function support exists in this mechanical, line-by-line translator. |
 | `.to.change(...)` / `.to.increase(...)` / `.to.decrease(...)` | Needs a before/after invocation pair around a function call — not expressible as a single flat assertion. |
 | `.to.be.empty` | Ambiguous target — Chai's `.empty` means length-0 for strings/arrays but "no own enumerable properties" for plain objects; a single translation can't safely cover both without knowing the runtime type. |
-| `pm.request.headers.get/has/remove/upsert(...)`, `pm.response.headers.has/all(...)`, `pm.cookies.*`, `pm.environment.unset/clear(...)`, `pm.variables.unset(...)`, `pm.info.*`, `pm.iterationData.*`, `pm.execution.*`, `pm.visualizer.*` | None of these have a `voiden.*` equivalent — no removal/unset operations exist on variables or headers (only get/set/push), no cookie-jar object beyond the read-only `voiden.response.cookies`, no request-metadata, iteration-data, runner-flow-control, or response-visualization API. |
+| `pm.request.headers.get/has/upsert(...)`, `pm.response.headers.has/all(...)`, `pm.cookies.*`, `pm.info.*`, `pm.iterationData.*`, `pm.execution.*`, `pm.visualizer.*` | None of these have a `voiden.*` equivalent — no header read/upsert helpers, no cookie-jar object beyond the read-only `voiden.response.cookies`, no request-metadata, iteration-data, runner-flow-control, or response-visualization API. |
 | General control flow (`for`/`while`/`switch`, arbitrary `if` outside a `pm.sendRequest` callback's `if (err)` guard), custom helper functions, or anything else not in a table above | Out of scope for a mechanical translator — leaves `{ safe: false }` fallback for manual review. |
 
 A `pm.*` call nested *inside* an assertion's expression (e.g. `pm.expect(x).to.eql(pm.environment.get("y"))`) is fine — the variable/field substitutions apply anywhere in an expression, not just as a whole statement. But the reverse check matters too: if a captured expression still contains an untranslated `pm.*` call after substitution (something not in the table, e.g. `pm.response.headers.has(...)`), that specific line — and therefore the whole script — must fall back to commented, not ship with a leftover `pm.*` reference inside otherwise-live code.
