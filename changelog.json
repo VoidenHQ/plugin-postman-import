@@ -1,5 +1,17 @@
 [
   {
+    "version": "v1.2.2",
+    "date": "14/12/2026",
+    "title": "sendRequest, unset and Header Removal",
+    "changes": {
+      "Added": [
+        "pm.sendRequest() is converted to voiden.sendRequest()",
+        "pm.environment, pm.variables, pm.globals and pm.collectionVariables unset() and clear() are converted",
+        "pm.request.headers.remove() is converted"
+      ]
+    }
+  },
+  {
     "version": "v1.2.1",
     "date": "16/09/2026",
     "title": "Table Corruption Fix",
@@ -98,7 +110,7 @@
         "Postman Collection v2.0 and v2.1 import",
         "Folder structure preserved as Voiden documents",
         "Environment variable mapping",
-        "Auth inheritance from parent folders"
+        "Request-level auth import (auth set on a collection or folder is not carried over)"
       ]
     }
   }
